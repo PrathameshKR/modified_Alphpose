@@ -3,5 +3,4 @@ opencv-python-headless>=4.8
 PyYAML>=6.0
 tqdm>=4.66
 Pillow>=10.0
-torch>=2.1
-torchvision>=0.16
+easydict>=1.10
