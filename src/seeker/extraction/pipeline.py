@@ -47,7 +47,7 @@ class ExtractionPipeline:
                     record = json.loads(line)
                     written.add(int(record["frame_index"]))
                 except (json.JSONDecodeError, KeyError, TypeError, ValueError):
-                    # A corrupt final line is ignored; a fresh record will be appended.
+                    # Ignore a corrupt/incomplete line; the frame can be retried.
                     continue
         return written
 
@@ -55,6 +55,7 @@ class ExtractionPipeline:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         output_path = self.output_dir / f"{video.video_id}.jsonl"
         done_path = self.output_dir / f"{video.video_id}.done.json"
+        progress_path = self.output_dir / f"{video.video_id}.progress.json"
 
         if self.skip_completed and done_path.is_file() and output_path.is_file():
             return {"video_id": video.video_id, "status": "skipped_complete"}
@@ -68,6 +69,17 @@ class ExtractionPipeline:
             stride = frame_stride_for_target_fps(
                 reader.fps, self.target_fps
             )
+            total_selected_frames = (
+                (reader.frame_count + stride - 1) // stride
+                if reader.frame_count > 0 else 0
+            )
+            selected_limit = total_selected_frames
+            if self.max_frames_per_video is not None:
+                selected_limit = min(
+                    total_selected_frames,
+                    max(0, int(self.max_frames_per_video)),
+                )
+
             selected = iter_frame_indices(
                 reader.frame_count,
                 stride=stride,
@@ -122,9 +134,11 @@ class ExtractionPipeline:
                 already_written.add(frame_index)
                 frames_written_this_run += 1
 
+        complete_run = selected_limit >= total_selected_frames
         summary = {
             "video_id": video.video_id,
-            "status": "completed",
+            "status": "completed" if complete_run else "partial",
+            "frames_selected_for_run": selected_limit,
             "frames_written_total": len(already_written),
             "frames_written_this_run": frames_written_this_run,
             "missing_mask_frames": missing_masks,
@@ -132,7 +146,15 @@ class ExtractionPipeline:
             "object_mapping_present": self.index.has_mapping(video.video_id),
             "output_file": str(output_path),
         }
-        write_json(done_path, summary)
+
+        # A smoke test or limited run must never create a completion marker.
+        if complete_run:
+            write_json(done_path, summary)
+            if progress_path.exists():
+                progress_path.unlink()
+        else:
+            write_json(progress_path, summary)
+
         return summary
 
     def run(self, max_videos: int | None = None) -> list[dict[str, Any]]:
