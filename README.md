@@ -101,3 +101,12 @@ The example keypoint list is abbreviated. Real output contains 17 COCO `[x, y, c
 The per-video mapping convention follows the original notebook: mapped nonzero IDs are objects; unmapped nonzero IDs are humans. If a mapping file is missing for a video, all nonzero mask IDs will consequently be treated as humans. The pipeline records whether a video had a mapping entry so this can be audited. Verify that this convention matches the annotation version attached to Kaggle.
 
 This repository is an extraction pipeline. It does not train an anomaly detector or the AlphaPose model.
+## Frozen AlphaPose compatibility note
+
+The current extraction runtime invokes the official AlphaPose FastPose ResNet-50 COCO-17 network as a frozen human-pose estimator on UBnormal mask-derived person crops. This is intentionally **not** the same as loading the official checkpoint into the earlier custom SeeKer multi-scale C2–C5 ROI-fusion model. The architectures and head parameter layouts differ; loading by tensor shape or silently skipping unmatched weights would not be a valid pretrained initialization. The existing custom multi-scale network should only be made the runtime model after a separately verified weight-transfer design and validation.
+
+For the current extraction objective—derive human keypoints and object boxes from UBnormal without pose training—the complete frozen AlphaPose estimator is the defensible baseline. Its detector is bypassed because UBnormal's masks already provide person proposals.
+
+## Upstream AlphaPose license
+
+AlphaPose's upstream README states that the project is available for free non-commercial use and requires a separate agreement for commercial use. Review the [upstream license and usage terms](https://github.com/MVIG-SJTU/AlphaPose) and the checkpoint/model terms before distributing this project or using it commercially.
