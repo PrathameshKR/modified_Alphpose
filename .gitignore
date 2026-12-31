@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.env
+outputs/
+checkpoints/
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+.DS_Store
