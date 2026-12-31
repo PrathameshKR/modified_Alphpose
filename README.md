@@ -1,68 +1,103 @@
-# SeeKer — UBnormal Human and Object Feature Extraction
+# SeeKer — UBnormal Human and Object Extraction
 
-SeeKer extracts human pose features and object annotations from UBnormal videos and stores both in a unified frame-level record.
+SeeKer extracts human pose and object information from **UBnormal only**. It writes both types of information into the same frame-level record.
 
-## Design
+## Agreed extraction design
 
-- **Dataset:** UBnormal only. HR-UBnormal is not used.
-- **Human branch:** frozen pretrained AlphaPose checkpoint; outputs person boxes, 17 COCO keypoints and confidence values.
-- **Object branch:** UBnormal instance masks plus `object_names_per_video.pkl`; outputs object instance IDs, category names and bounding boxes.
-- **Output:** one JSONL file per video, one record per sampled frame, with both `humans` and `objects`.
-- **Runtime:** Kaggle Notebook with GPU. Writes to `/kaggle/working`.
+1. Read an RGB frame from a UBnormal video.
+2. Read its aligned UBnormal instance-ID mask: `{video_id}_{frame_index:04d}_gt.png`.
+3. Use `object_names_per_video.pkl` to interpret instance IDs:
+   - IDs listed in the current video's mapping are non-human object instances; their mapped values are the object categories.
+   - Nonzero IDs absent from that video's mapping are treated as human instances, consistent with the instance-association logic in the original project notebook.
+4. Compute a bounding box from each human instance mask and pass that box to a **frozen pretrained AlphaPose COCO-17 pose model**.
+5. Compute object boxes directly from the corresponding object masks.
+6. Write human poses and objects together to one JSONL file per video.
 
-## Important distinction
+HR-UBnormal is not used. No pose-label training is performed in this extraction stage.
 
-The pretrained AlphaPose checkpoint is not the same as ImageNet-pretrained SE-ResNet-50 weights. Place an actual AlphaPose pose checkpoint in a Kaggle input dataset and configure its path. The loader intentionally fails if no checkpoint is supplied; it will not silently substitute random weights.
+## AlphaPose implementation
 
-The UBnormal mask mapping is used only to interpret instance IDs. A missing mapping entry does **not** automatically prove that every nonzero mask instance is a human. The object extractor labels only IDs explicitly present in the mapping and preserves unknown IDs as `unmapped_instances` for audit.
+This project uses the official [MVIG-SJTU/AlphaPose](https://github.com/MVIG-SJTU/AlphaPose) FastPose ResNet-50 COCO-17 configuration and pretrained checkpoint. The UBnormal mask supplies person regions, so AlphaPose's external person detector is bypassed; the pretrained pose model estimates keypoints inside those person crops.
+
+Official model zoo:
+- Config: `configs/coco/resnet/256x192_res50_lr1e-3_1x.yaml`
+- Checkpoint: `fast_res50_256x192.pth`
+- Official model zoo download: [AlphaPose MODEL_ZOO.md](https://github.com/MVIG-SJTU/AlphaPose/blob/master/docs/MODEL_ZOO.md)
+
+The checkpoint is not committed to this repository. Attach it to the Kaggle notebook as a Kaggle Dataset and set its path in the notebook/config. The loader uses strict state-dictionary loading and fails on incompatible checkpoint/model combinations; it never silently falls back to random pose weights.
+
+## Repository layout
+
+```text
+configs/kaggle.yaml
+notebooks/seeker_kaggle.ipynb
+scripts/
+  inspect_ubnormal.py
+  run_extraction.py
+src/seeker/
+  data/ubnormal.py
+  extraction/
+    humans.py
+    objects.py
+    pipeline.py
+  utils/io.py
+```
 
 ## Kaggle setup
 
-1. Add the UBnormal dataset to the notebook.
-2. Add `object_names_per_video.pkl` as a Kaggle dataset.
-3. Add the pretrained AlphaPose checkpoint as a Kaggle dataset.
-4. Enable a GPU accelerator.
-5. Open `notebooks/seeker_kaggle.ipynb` and execute cells from top to bottom.
+1. Create/attach Kaggle Datasets for UBnormal, `object_names_per_video.pkl`, and the AlphaPose checkpoint.
+2. Enable a GPU accelerator and Internet for cloning the official AlphaPose source and downloading any missing Python dependencies/ImageNet initialization weights.
+3. Open `notebooks/seeker_kaggle.ipynb`.
+4. Run the setup and dataset-inspection cells.
+5. Run the one-video/one-frame smoke test before starting the full extraction.
+6. The full pipeline writes to `/kaggle/working/seeker_outputs`.
 
-Set the dataset paths and AlphaPose adapter configuration in `configs/kaggle.yaml`.
+The notebook discovers the mapping file and AlphaPose checkpoint under `/kaggle/input`, then writes an explicit runtime YAML config. Check the printed paths before starting.
 
-## AlphaPose adapter
+## Output format
 
-AlphaPose implementations/checkpoints differ in backbone, detector, pose model and checkpoint key naming. Configure the installed AlphaPose repository/model factory and checkpoint in the YAML file. The generic adapter exposes a strict integration boundary; adapt its `predict()` method to the exact AlphaPose API/version used by the checkpoint. No incompatible model weights are loaded into SeeKer layers by assumption.
-
-## Output schema
-
-Each JSONL line represents one sampled frame:
+One `{video_id}.jsonl` file is created per video. Every line represents one sampled frame and contains both humans and objects:
 
 ```json
 {
-  "video_id": "abnormal_scene_11_scenario_3",
-  "frame_index": 120,
-  "timestamp_seconds": 4.0,
+  "video_id": "abnormal_scene_1_scenario_1",
+  "frame_index": 45,
+  "timestamp_seconds": 1.5,
+  "frame_width": 1080,
+  "frame_height": 720,
   "humans": [
     {
-      "bbox_xyxy": [10, 20, 120, 250],
-      "keypoints": [[0, 0, 0]],
-      "pose_score": 0.91
+      "instance_id": 1,
+      "bbox_xyxy": [110, 70, 350, 650],
+      "keypoints": [
+        [180.2, 105.6, 0.91]
+      ],
+      "pose_score": 0.82
     }
   ],
   "objects": [
     {
       "instance_id": 2,
       "category": "car",
-      "bbox_xyxy": [140, 90, 400, 300]
+      "bbox_xyxy": [400, 260, 810, 620],
+      "pixel_area": 48210
     }
-  ],
-  "unmapped_instances": []
+  ]
 }
 ```
 
-Coordinates are in original-frame pixel space. The keypoint list contains 17 COCO `[x, y, confidence]` triplets.
+The example keypoint list is abbreviated. Real output contains 17 COCO `[x, y, confidence]` triplets. Coordinates and boxes are in original-frame pixel space.
 
-## Resume and integrity
+## Sampling, resuming, and outputs
 
-The extractor skips a video only when its output file has a completion marker. Each processed frame is appended and flushed, making interrupted runs inspectable. A video is marked complete only after the full selected frame range has been processed.
+- `sampling.target_fps: 1.0` is the default to keep Kaggle extraction manageable. Set it to `null` to process every source frame.
+- `sampling.max_frames_per_video` can limit a smoke test.
+- Each JSONL line is flushed to disk. If a Kaggle session stops, rerunning the pipeline skips frame indices already written.
+- A `.done.json` marker is written only when the selected frame range completes.
+- Large datasets, checkpoints, and extracted outputs are excluded from Git.
 
-## Scope
+## Important assumptions to audit
 
-This repository implements feature extraction and serialization, not anomaly classification or training. The downstream human-object relational and temporal anomaly model will consume these JSONL files.
+The per-video mapping convention follows the original notebook: mapped nonzero IDs are objects; unmapped nonzero IDs are humans. If a mapping file is missing for a video, all nonzero mask IDs will consequently be treated as humans. The pipeline records whether a video had a mapping entry so this can be audited. Verify that this convention matches the annotation version attached to Kaggle.
+
+This repository is an extraction pipeline. It does not train an anomaly detector or the AlphaPose model.
