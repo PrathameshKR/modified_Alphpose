@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -8,10 +9,11 @@ from tqdm import tqdm
 from seeker.data.ubnormal import (
     UBnormalIndex,
     VideoFrameReader,
+    frame_stride_for_target_fps,
     iter_frame_indices,
 )
 from seeker.extraction.humans import AlphaPoseAdapter
-from seeker.extraction.objects import UBnormalObjectExtractor
+from seeker.extraction.objects import UBnormalInstanceParser
 from seeker.utils.io import append_jsonl, write_json
 
 
@@ -20,55 +22,86 @@ class ExtractionPipeline:
         self,
         index: UBnormalIndex,
         human_extractor: AlphaPoseAdapter,
-        object_extractor: UBnormalObjectExtractor,
+        instance_parser: UBnormalInstanceParser,
         output_dir: str | Path,
-        frame_stride: int = 1,
+        target_fps: float | None = 1.0,
         max_frames_per_video: int | None = None,
         skip_completed: bool = True,
     ) -> None:
         self.index = index
         self.human_extractor = human_extractor
-        self.object_extractor = object_extractor
+        self.instance_parser = instance_parser
         self.output_dir = Path(output_dir)
-        self.frame_stride = frame_stride
+        self.target_fps = target_fps
         self.max_frames_per_video = max_frames_per_video
         self.skip_completed = skip_completed
 
+    @staticmethod
+    def _already_written_frames(output_path: Path) -> set[int]:
+        written: set[int] = set()
+        if not output_path.is_file():
+            return written
+        with output_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    record = json.loads(line)
+                    written.add(int(record["frame_index"]))
+                except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                    # A corrupt final line is ignored; a fresh record will be appended.
+                    continue
+        return written
+
     def run_video(self, video) -> dict[str, Any]:
+        self.output_dir.mkdir(parents=True, exist_ok=True)
         output_path = self.output_dir / f"{video.video_id}.jsonl"
         done_path = self.output_dir / f"{video.video_id}.done.json"
 
         if self.skip_completed and done_path.is_file() and output_path.is_file():
             return {"video_id": video.video_id, "status": "skipped_complete"}
 
-        mapping = self.index.mapping_for(video.video_id)
-        frame_records = 0
+        already_written = self._already_written_frames(output_path)
+        frames_written_this_run = 0
         missing_masks = 0
+        failed_frames = 0
 
         with VideoFrameReader(video.video_path) as reader:
-            selected = list(iter_frame_indices(
+            stride = frame_stride_for_target_fps(
+                reader.fps, self.target_fps
+            )
+            selected = iter_frame_indices(
                 reader.frame_count,
-                self.frame_stride,
-                self.max_frames_per_video
-            ))
+                stride=stride,
+                max_frames=self.max_frames_per_video,
+            )
+
             for frame_index in tqdm(
                 selected, desc=video.video_id, leave=False
             ):
-                frame = reader.read(frame_index)
-                if frame is None:
+                if frame_index in already_written:
                     continue
 
-                humans = self.human_extractor.predict(frame)
+                rgb_frame = reader.read(frame_index)
+                if rgb_frame is None:
+                    failed_frames += 1
+                    continue
+
                 try:
-                    objects, unmapped = self.object_extractor.extract(
-                        video.annotation_dir,
-                        video.video_id,
-                        frame_index,
-                        mapping,
+                    human_instances, object_records = self.instance_parser.parse(
+                        annotation_dir=video.annotation_dir,
+                        video_id=video.video_id,
+                        frame_index=frame_index,
+                        object_mapping=self.index.mapping_for(video.video_id),
+                        expected_frame_shape=rgb_frame.shape[:2],
                     )
                 except FileNotFoundError:
                     missing_masks += 1
                     continue
+
+                # UBnormal mask-derived boxes act as person proposals.
+                # AlphaPose performs only keypoint estimation on these ROIs.
+                human_poses = self.human_extractor.predict(
+                    rgb_frame, human_instances
+                )
 
                 record = {
                     "video_id": video.video_id,
@@ -76,29 +109,39 @@ class ExtractionPipeline:
                     "timestamp_seconds": (
                         frame_index / reader.fps if reader.fps > 0 else None
                     ),
-                    "frame_width": int(frame.shape[1]),
-                    "frame_height": int(frame.shape[0]),
-                    "humans": humans,
-                    "objects": objects,
-                    "unmapped_instances": unmapped,
+                    "frame_width": int(rgb_frame.shape[1]),
+                    "frame_height": int(rgb_frame.shape[0]),
+                    "human_detection_source": "ubnormal_instance_mask",
+                    "pose_model": "AlphaPose FastPose ResNet50 COCO-17 (frozen)",
+                    "object_mapping_present": self.index.has_mapping(video.video_id),
+                    "humans": human_poses,
+                    "objects": object_records,
                 }
+
                 append_jsonl(output_path, record)
-                frame_records += 1
+                already_written.add(frame_index)
+                frames_written_this_run += 1
 
         summary = {
             "video_id": video.video_id,
             "status": "completed",
-            "frames_written": frame_records,
+            "frames_written_total": len(already_written),
+            "frames_written_this_run": frames_written_this_run,
             "missing_mask_frames": missing_masks,
+            "failed_video_reads": failed_frames,
+            "object_mapping_present": self.index.has_mapping(video.video_id),
             "output_file": str(output_path),
-            "object_mapping_present": video.video_id in self.index.object_mapping,
         }
         write_json(done_path, summary)
         return summary
 
-    def run(self) -> list[dict[str, Any]]:
+    def run(self, max_videos: int | None = None) -> list[dict[str, Any]]:
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        videos = self.index.list_videos()
+        if max_videos is not None:
+            videos = videos[:max_videos]
+
         summaries = []
-        for video in self.index.list_videos():
+        for video in videos:
             summaries.append(self.run_video(video))
         return summaries
