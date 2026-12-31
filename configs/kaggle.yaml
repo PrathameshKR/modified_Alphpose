@@ -1,0 +1,25 @@
+# Kaggle paths. Update these to match the attached Kaggle datasets.
+dataset:
+  ubnormal_root: /kaggle/input/ubnormal
+  object_mapping_path: /kaggle/input/object-mapping/object_names_per_video.pkl
+  video_glob: "**/*.mp4"
+  annotation_suffix: "_annotations"
+  mask_pattern: "{video_id}_{frame_id}_gt.png"
+
+sampling:
+  frame_stride: 1
+  max_frames_per_video: null
+
+alphapose:
+  repo_path: /kaggle/working/AlphaPose
+  checkpoint_path: /kaggle/input/alphapose-checkpoint/alphapose.pth
+  config_path: null
+  device: cuda
+  num_keypoints: 17
+  # This implementation requires an explicit adapter for the chosen AlphaPose release.
+  adapter: alphapose_v1
+
+output:
+  directory: /kaggle/working/seeker_outputs
+  flush_every_frames: 1
+  skip_completed_videos: true
